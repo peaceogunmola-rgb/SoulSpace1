@@ -1,0 +1,307 @@
+import { useEffect, useRef, useState } from "react";
+
+import { initializeApp } from "firebase/app";
+import {
+  getFirestore,
+  collection,
+  addDoc,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  doc,
+  updateDoc,
+  deleteDoc,
+  getDoc,
+  getDocs,
+  increment,
+} from "firebase/firestore";
+import {
+  getAuth,
+  onAuthStateChanged,
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  signOut,
+} from "firebase/auth";
+
+import {
+  getStorage,
+  ref,
+  uploadBytes,
+  getDownloadURL,
+} from "firebase/storage";
+
+const firebaseConfig = {
+  apiKey: "YOUR_API_KEY",
+  authDomain: "YOUR_AUTH_DOMAIN",
+  projectId: "YOUR_PROJECT_ID",
+  storageBucket: "YOUR_STORAGE_BUCKET",
+  messagingSenderId: "YOUR_SENDER_ID",
+  appId: "YOUR_APP_ID",
+};
+
+const app = initializeApp(firebaseConfig);
+const db = getFirestore(app);
+const auth = getAuth(app);
+const storage = getStorage(app);
+
+const rooms = ["general", "chill", "study"];
+const corners = ["faith", "academic"];
+
+function soulAI(text) {
+  const t = text.toLowerCase();
+  if (t.includes("pray")) return "🙏 Stay strong. God is with you.";
+  if (t.includes("stress") || t.includes("tired")) return "🤍 Rest matters. You’re doing enough.";
+  if (t.includes("study")) return "📚 Small steps daily win.";
+  return "🤍 I’m here with you.";
+}
+
+export default function SoulSpaceApp() {
+  const [user, setUser] = useState(null);
+  const [uid, setUid] = useState(null);
+
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+
+  const [message, setMessage] = useState("");
+  const [messages, setMessages] = useState([]);
+
+  const [mode, setMode] = useState("login");
+  const [activeChat, setActiveChat] = useState({ type: "room", id: "general" });
+
+  const [users, setUsers] = useState([]);
+  const [typingUsers, setTypingUsers] = useState({});
+
+  const typingRef = useRef(null);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (u) => {
+      if (u) {
+        setUid(u.uid);
+        setUser(u);
+
+        await setDoc(
+          doc(db, "users", u.uid),
+          { email: u.email, online: true, lastSeen: serverTimestamp() },
+          { merge: true }
+        );
+
+        const interval = setInterval(() => {
+          updateDoc(doc(db, "users", u.uid), {
+            lastSeen: serverTimestamp(),
+          });
+        }, 15000);
+
+        return () => clearInterval(interval);
+      } else {
+        setUser(null);
+        setUid(null);
+      }
+    });
+
+    return () => unsub();
+  }, []);
+
+  useEffect(() => {
+    const unsub = onSnapshot(collection(db, "users"), (snap) => {
+      setUsers(
+        snap.docs.map(d => ({ uid: d.id, ...d.data() }))
+          .filter(u => u.uid !== uid)
+      );
+    });
+    return () => unsub();
+  }, [uid]);
+
+  useEffect(() => {
+    const col = collection(
+      db,
+      activeChat.type === "room" ? "rooms" : "dms",
+      activeChat.id,
+      "messages"
+    );
+
+    const q = query(col, orderBy("createdAt"));
+
+    const unsub = onSnapshot(q, async (snap) => {
+      setMessages(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+
+      if (uid) {
+        await updateDoc(doc(db, "users", uid), {
+          [`unread.${activeChat.id}`]: 0,
+        });
+      }
+    });
+
+    return () => unsub();
+  }, [activeChat, uid]);
+
+  const login = async () => {
+    try {
+      if (mode === "signup") await createUserWithEmailAndPassword(auth, email, password);
+      else await signInWithEmailAndPassword(auth, email, password);
+    } catch (e) {
+      alert(e.message);
+    }
+  };
+
+  const logout = async () => {
+    if (uid) {
+      await updateDoc(doc(db, "users", uid), {
+        online: false,
+        lastSeen: serverTimestamp(),
+      });
+    }
+    await signOut(auth);
+  };
+
+  const getDmId = (a, b) => [a, b].sort().join("_");
+
+  const openDm = (otherUid) => {
+    setActiveChat({ type: "dm", id: getDmId(uid, otherUid) });
+  };
+
+  const handleTyping = async (v) => {
+    setMessage(v);
+
+    if (!uid) return;
+
+    await setDoc(doc(db, "typing", `${activeChat.id}_${uid}`), {
+      uid,
+      chatId: activeChat.id,
+      typing: true,
+    });
+
+    clearTimeout(typingRef.current);
+    typingRef.current = setTimeout(async () => {
+      await setDoc(doc(db, "typing", `${activeChat.id}_${uid}`), {
+        uid,
+        chatId: activeChat.id,
+        typing: false,
+      });
+    }, 800);
+  };
+
+  useEffect(() => {
+    const unsub = onSnapshot(collection(db, "typing"), (snap) => {
+      const map = {};
+      snap.docs.forEach(d => {
+        const data = d.data();
+        if (data.chatId === activeChat.id && data.typing) {
+          map[data.uid] = true;
+        }
+      });
+      setTypingUsers(map);
+    });
+    return () => unsub();
+  }, [activeChat]);
+
+  const sendMessage = async () => {
+    if (!message.trim()) return;
+
+    const text = message;
+    setMessage("");
+
+    const col = collection(
+      db,
+      activeChat.type === "room" ? "rooms" : "dms",
+      activeChat.id,
+      "messages"
+    );
+
+    await addDoc(col, {
+      uid,
+      user: user.email,
+      text,
+      createdAt: serverTimestamp(),
+    });
+
+    const allUsers = await getDocs(collection(db, "users"));
+    allUsers.forEach(async (u) => {
+      if (u.id !== uid) {
+        await updateDoc(doc(db, "users", u.id), {
+          [`unread.${activeChat.id}`]: increment(1),
+        });
+      }
+    });
+
+    if (activeChat.type === "room" && (activeChat.id === "faith" || activeChat.id === "academic")) {
+      setTimeout(async () => {
+        await addDoc(col, {
+          uid: "soul-ai",
+          user: "SoulAI",
+          text: soulAI(text),
+          createdAt: serverTimestamp(),
+        });
+      }, 900);
+    }
+  };
+
+  const uploadProfile = async (file) => {
+    if (!file || !uid) return;
+    const r = ref(storage, `profiles/${uid}`);
+    await uploadBytes(r, file);
+    const url = await getDownloadURL(r);
+    await updateDoc(doc(db, "users", uid), { photoURL: url });
+  };
+
+  if (!user) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-purple-200 to-blue-200">
+        <div className="bg-white p-6 rounded-xl w-80">
+          <h1 className="font-bold mb-3">SoulSpace ✨</h1>
+          <input className="w-full p-2 border mb-2" value={email} onChange={e=>setEmail(e.target.value)} placeholder="Email" />
+          <input className="w-full p-2 border mb-3" type="password" value={password} onChange={e=>setPassword(e.target.value)} placeholder="Password" />
+          <button onClick={login} className="w-full bg-purple-500 text-white py-2 rounded">
+            {mode === "signup" ? "Sign up" : "Login"}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen flex">
+      <div className="w-64 bg-white border-r p-3 overflow-y-auto">
+        <h2 className="font-bold">Corners</h2>
+        {[...corners, ...rooms].map(r => (
+          <button key={r} onClick={()=>setActiveChat({type:"room", id:r})} className="block w-full text-left px-2 py-1 hover:bg-gray-100">
+            #{r}
+          </button>
+        ))}
+
+        <h2 className="font-bold mt-3">People</h2>
+        {users.map(u => (
+          <button key={u.uid} onClick={()=>openDm(u.uid)} className="block w-full text-left px-2 py-1">
+            {u.email} {u.online ? "🟢" : "⚫"}
+          </button>
+        ))}
+      </div>
+
+      <div className="flex-1 flex flex-col">
+        <header className="p-3 border-b flex justify-between">
+          <span>{activeChat.id}</span>
+          <button onClick={logout} className="text-red-500">Logout</button>
+        </header>
+
+        {Object.keys(typingUsers).length > 0 && (
+          <div className="text-xs p-2 text-gray-500">someone is typing...</div>
+        )}
+
+        <div className="flex-1 p-4 overflow-y-auto space-y-2">
+          {messages.map(m => (
+            <div key={m.id} className={`p-2 rounded max-w-xs ${m.uid===uid?"ml-auto bg-purple-500 text-white":"bg-gray-100"}`}>
+              <p className="text-xs opacity-70">{m.user}</p>
+              <p>{m.text}</p>
+            </div>
+          ))}
+        </div>
+
+        <div className="p-3 border-t flex gap-2">
+          <input className="flex-1 border p-2" value={message} onChange={e=>handleTyping(e.target.value)} />
+          <button onClick={sendMessage} className="bg-purple-500 text-white px-4">Send</button>
+        </div>
+      </div>
+    </div>
+  );
+}
